@@ -22,4 +22,6 @@ if grep -E 'pkg/passkey/|passkey\.' /tmp/blood-passkey-lint.$$; then
   exit 1
 fi
 rm -f /tmp/blood-passkey-lint.$$
+(cd tools/compare && bun install --frozen-lockfile --silent)
+for seed in 1 2 3 4; do bun tools/compare/compare.ts 300 "$seed"; done
 echo "gate ok ($(blood --version))"

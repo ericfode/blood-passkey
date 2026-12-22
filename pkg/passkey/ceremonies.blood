@@ -1,0 +1,84 @@
+namespace passkey
+
+pub struct User {
+    pub id: Vec<u8>
+    pub name: str
+    pub display_name: str
+}
+
+pub fn Site.begin_registration(site: Site, mut open: Challenges, session: [u8], user: User, existing: Vec<Vec<u8>>, random: [u8; 32], now_ms: u64) -> str
+    requires user.id.len() >= 1 && user.id.len() <= 64 {
+    open.issue(.Register, session, user.id, random, now_ms)
+    let out = std.json.Writer.new()
+    out.object { w =>
+        w.field_str("challenge", to_base64url(random))
+        w.field_object("rp") { rp =>
+            rp.field_str("id", site.id)
+            rp.field_str("name", site.name)
+        }
+        w.field_object("user") { u =>
+            u.field_str("id", to_base64url(user.id))
+            u.field_str("name", user.name)
+            u.field_str("displayName", user.display_name)
+        }
+        w.field_array("pubKeyCredParams") { keys =>
+            for algorithm in [Algorithm.Es256, Algorithm.EdDsa, Algorithm.Rs256] {
+                keys.object { key =>
+                    key.field_str("type", "public-key")
+                    key.field_i64("alg", algorithm.cose_id())
+                }
+            }
+        }
+        w.field_u64("timeout", open.lifetime_ms)
+        write_ids(mut w, "excludeCredentials", existing)
+        w.field_object("authenticatorSelection") { choice =>
+            choice.field_str("residentKey", "required")
+            choice.field_bool("requireResidentKey", true)
+            choice.field_str("userVerification", verification_name(site.verification))
+        }
+        w.field_str("attestation", "none")
+    }
+    std.json.Writer.finish(move out)
+}
+
+pub fn Site.finish_registration(site: Site, mut open: Challenges, session: [u8], user_id: [u8], r: Registration, now_ms: u64) -> Registered fails { Refused } {
+    let challenge = read_client_data(r.client_data)?.challenge
+    if !open.take(.Register, session, user_id, challenge, now_ms) { fail .WrongChallenge }
+    site.check_registration(user_id, r, challenge)?
+}
+
+pub fn Site.begin_sign_in(site: Site, mut open: Challenges, session: [u8], allowed: Vec<Vec<u8>>, random: [u8; 32], now_ms: u64) -> str {
+    open.issue(.SignIn, session, [], random, now_ms)
+    let out = std.json.Writer.new()
+    out.object { w =>
+        w.field_str("challenge", to_base64url(random))
+        w.field_str("rpId", site.id)
+        w.field_u64("timeout", open.lifetime_ms)
+        write_ids(mut w, "allowCredentials", allowed)
+        w.field_str("userVerification", verification_name(site.verification))
+    }
+    std.json.Writer.finish(move out)
+}
+
+pub fn Site.finish_sign_in(site: Site, mut open: Challenges, session: [u8], stored: Credential, a: Assertion, now_ms: u64) -> SignedIn fails { Refused } {
+    let challenge = read_client_data(a.client_data)?.challenge
+    if !open.take(.SignIn, session, [], challenge, now_ms) { fail .WrongChallenge }
+    site.check_sign_in(stored, a, challenge)?
+}
+
+priv fn write_ids(mut w: std.json.Writer, name: str, ids: Vec<Vec<u8>>) {
+    w.field_array(name) { list =>
+        for id in ids {
+            list.object { entry =>
+                entry.field_str("type", "public-key")
+                entry.field_str("id", to_base64url(id))
+            }
+        }
+    }
+}
+
+priv fn verification_name(v: UserVerification) -> str {
+    match v { .Required => "required", .Preferred => "preferred", .Discouraged => "discouraged" }
+}
+
+priv fn to_base64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }

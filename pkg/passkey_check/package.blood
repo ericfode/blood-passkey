@@ -1,0 +1,7 @@
+Package {
+    name: "passkey_check"
+    version: "0.1.0"
+    entry: "passkey_check.main"
+    caps: [.Fs, .Stdio]
+    deps: [Dep { name: "passkey", caps: [.Fs] }]
+}

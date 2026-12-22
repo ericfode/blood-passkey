@@ -1,0 +1,51 @@
+namespace passkey
+
+@derive(Eq, Ord, Hash)
+pub struct Challenges {
+    priv lifetime_ms: u64
+    priv capacity: u64
+    priv open: Vec<Open>
+}
+
+@derive(Eq, Ord, Hash)
+priv struct Open {
+    priv challenge: [u8; 32]
+    priv purpose: [u8; 32]
+    priv issued_ms: u64
+}
+
+pub fn Challenges.new(lifetime_ms: u64, capacity: u64) -> Challenges requires lifetime_ms > 0 && capacity > 0 {
+    Challenges { lifetime_ms, capacity, open: [] }
+}
+
+pub fn Challenges.lifetime_ms(c: Challenges) -> u64 { c.lifetime_ms }
+
+pub fn Challenges.len(c: Challenges) -> u64 { c.open.len() }
+
+pub fn Challenges.issue(mut c: Challenges, ceremony: Ceremony, session: [u8], user: [u8], random: [u8; 32], now_ms: u64) {
+    let lifetime_ms = c.lifetime_ms
+    c.open.retain { o => is_fresh(o.issued_ms, now_ms, lifetime_ms) && o.challenge != random }
+    if c.open.len() >= c.capacity { c.open = c.open[1..].to_vec() }
+    c.open.push(Open { challenge: random, purpose: purpose_of(ceremony, session, user), issued_ms: now_ms })
+}
+
+pub fn Challenges.take(mut c: Challenges, ceremony: Ceremony, session: [u8], user: [u8], challenge: [u8], now_ms: u64) -> bool {
+    let purpose = purpose_of(ceremony, session, user)
+    let lifetime_ms = c.lifetime_ms
+    let good = c.open.any { o => std.crypto.ct_eq(o.challenge, challenge) && o.purpose == purpose && is_fresh(o.issued_ms, now_ms, lifetime_ms) }
+    c.open.retain { o => !std.crypto.ct_eq(o.challenge, challenge) }
+    good
+}
+
+priv fn is_fresh(issued_ms: u64, now_ms: u64, lifetime_ms: u64) -> bool {
+    now_ms >= issued_ms && now_ms - issued_ms < lifetime_ms
+}
+
+priv fn purpose_of(ceremony: Ceremony, session: [u8], user: [u8]) -> [u8; 32] {
+    let text = std.bytes.Bytes.new()
+    text.push_byte(if ceremony is .Register { 1 } else { 2 })
+    text.push_u64_be(session.len())
+    text.push_bytes(session)
+    text.push_bytes(user)
+    std.crypto.sha256(text)
+}

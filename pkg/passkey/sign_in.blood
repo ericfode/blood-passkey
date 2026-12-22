@@ -47,7 +47,9 @@ pub fn Site.check_sign_in(site: Site, stored: Credential, a: Assertion, challeng
     accept_authenticator(site, data)?
     if !backup_consistent(stored.backup, data.backup) { fail .BackupChanged }
     if !stored.key.verifies(signed_bytes(a.authenticator_data, a.client_data), a.signature) { fail .BadSignature }
-    if (stored.sign_count != 0 || data.sign_count != 0) && data.sign_count <= stored.sign_count { fail .CounterStuck }
+    if !counter_advances(stored.sign_count, data.sign_count) { fail .CounterStuck }
     let credential = Credential { sign_count: data.sign_count, backup: data.backup, ..stored.clone() }
     SignedIn { credential, user_verified: data.user_verified }
 }
+
+priv fn counter_advances(before: u32, now: u32) -> bool { now > before || (before == 0 && now == 0) }

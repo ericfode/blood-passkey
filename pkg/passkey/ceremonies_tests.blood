@@ -1,0 +1,84 @@
+namespace passkey.tests
+
+priv const RANDOM: [u8; 32] = [7; 32]
+
+priv fn person() -> passkey.User { passkey.User { id: b"user", name: "sam", display_name: "Sam \"S\" Doe" } }
+
+priv fn enrolled(place: passkey.Site, mut open: passkey.Challenges, session: [u8], user: [u8], json: str, now_ms: u64) -> passkey.Registered fails { passkey.Refused } {
+    place.finish_registration(mut open, session, user, passkey.Registration.decode(json)?, now_ms)?
+}
+
+priv fn signed_in(place: passkey.Site, mut open: passkey.Challenges, session: [u8], stored: passkey.Credential, json: str, now_ms: u64) -> passkey.SignedIn fails { passkey.Refused } {
+    place.finish_sign_in(mut open, session, stored, passkey.Assertion.decode(json)?, now_ms)?
+}
+
+test "a passkey is registered and then signs in once per challenge" {
+    let place = site(.Required)?
+    let open = passkey.Challenges.new(60_000, 8)
+    let d = Device {}
+    let a = Answer { kind: "webauthn.create" }
+    let made_json = registration_json(d.id, client_data_of(a), attestation_of(d, a, "none")?)
+    let _ = place.begin_registration(mut open, b"s1", person(), [], RANDOM, 1_000)
+    let made = (try enrolled(place, mut open, b"s1", b"user", made_json, 2_000))?
+    assert (try enrolled(place, mut open, b"s1", b"user", made_json, 2_000)).err() == .Some(.WrongChallenge)
+    let answer = answer_json(d, Answer { user: .Some(b"user") })
+    assert (try signed_in(place, mut open, b"s1", made.credential, answer, 3_000)).err() == .Some(.WrongChallenge)
+    let _ = place.begin_sign_in(mut open, b"s1", [], RANDOM, 3_000)
+    assert (try signed_in(place, mut open, b"s1", made.credential, answer, 62_999)).is_ok()
+    assert (try signed_in(place, mut open, b"s1", made.credential, answer, 62_999)).err() == .Some(.WrongChallenge)
+    let _ = place.begin_sign_in(mut open, b"s1", [], RANDOM, 3_000)
+    assert (try signed_in(place, mut open, b"s1", made.credential, answer, 63_000)).err() == .Some(.WrongChallenge)
+    assert open.len() == 0
+}
+
+test "a registration begun for one user or session cannot finish for another" {
+    let place = site(.Required)?
+    let d = Device {}
+    let a = Answer { kind: "webauthn.create" }
+    let json = registration_json(d.id, client_data_of(a), attestation_of(d, a, "none")?)
+    let cases: Vec<(str, str, bool)> = [("s1", "user", true), ("s1", "other", false), ("s2", "user", false), ("s1u", "ser", false)]
+    for row in cases {
+        let open = passkey.Challenges.new(60_000, 8)
+        let _ = place.begin_registration(mut open, b"s1", person(), [], RANDOM, 0)
+        assert (try enrolled(place, mut open, std.bytes.of_str(row.0), std.bytes.of_str(row.1), json, 1)).is_ok() == row.2
+    }
+}
+
+test "a failed answer uses up its challenge" {
+    let place = site(.Required)?
+    let open = passkey.Challenges.new(60_000, 8)
+    let d = Device {}
+    let stored = stored_key(d)?
+    let _ = place.begin_sign_in(mut open, b"s1", [], RANDOM, 0)
+    assert (try signed_in(place, mut open, b"s1", stored, answer_json(Device { seed: [4; 32] }, Answer {}), 1)).err() == .Some(.BadSignature)
+    assert (try signed_in(place, mut open, b"s1", stored, answer_json(d, Answer {}), 1)).err() == .Some(.WrongChallenge)
+}
+
+test "the oldest challenge gives way when the desk is full" {
+    let open = passkey.Challenges.new(60_000, 2)
+    for i in 0..3 {
+        let random: [u8; 32] = [0; 32]
+        random[0] = i.to_u8()
+        open.issue(.SignIn, b"s", [], random, i)
+    }
+    let first: [u8; 32] = [0; 32]
+    let last: [u8; 32] = [0; 32]
+    last[0] = 2
+    assert open.len() == 2
+    assert !open.take(.SignIn, b"s", [], first, 3)
+    assert open.take(.SignIn, b"s", [], last, 3)
+}
+
+test "a clock that moved back refuses the challenge" {
+    let open = passkey.Challenges.new(60_000, 2)
+    open.issue(.SignIn, b"s", [], RANDOM, 10)
+    assert !open.take(.SignIn, b"s", [], RANDOM, 9)
+}
+
+test "the browser gets the site, the challenge and the known keys" {
+    let place = site(.Required)?
+    let open = passkey.Challenges.new(60_000, 8)
+    let challenge = b64(RANDOM)
+    assert place.begin_registration(mut open, b"s", person(), [[1, 2]], RANDOM, 0) == "{\"challenge\":\"$challenge\",\"rp\":{\"id\":\"example.org\",\"name\":\"Example\"},\"user\":{\"id\":\"dXNlcg\",\"name\":\"sam\",\"displayName\":\"Sam \\\"S\\\" Doe\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-257}],\"timeout\":60000,\"excludeCredentials\":[{\"type\":\"public-key\",\"id\":\"AQI\"}],\"authenticatorSelection\":{\"residentKey\":\"required\",\"requireResidentKey\":true,\"userVerification\":\"required\"},\"attestation\":\"none\"}"
+    assert place.begin_sign_in(mut open, b"s", [], RANDOM, 0) == "{\"challenge\":\"$challenge\",\"rpId\":\"example.org\",\"timeout\":60000,\"allowCredentials\":[],\"userVerification\":\"required\"}"
+}

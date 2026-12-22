@@ -1,0 +1,119 @@
+namespace passkey_check
+
+@derive(std.Json)
+priv struct Request {
+    priv op: str
+    priv verified: bool = false
+    priv response: str = ""
+    priv challenge: str = ""
+    priv id: str = ""
+    priv key: str = ""
+    priv count: u64 = 0
+    priv user: str = ""
+    priv backup: str = "Unknown"
+    priv now_ms: u64 = 0
+}
+
+priv const ORIGIN: str = "http://localhost:8787"
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    let open = passkey.Challenges.new(60_000, 16)
+    while std.sys.Stdio.read_in(mut input)? > 0 {
+        while std.bytes.find_byte_opt(input.view_of(), '\n') is .Some(end) {
+            let line = std.slice.to_vec(input.view_of()[..end])
+            input.consume(end + 1)
+            std.sys.Stdio.write_out("${answer(mut open, line)}\n")?
+        }
+    }
+    0
+}
+
+priv fn answer(mut open: passkey.Challenges, line: [u8]) -> str {
+    try { served(mut open, std.json.decode<Request>(std.text.from_utf8_slice(line)?)?)? } catch {
+        std.Malformed { .. } => refused("BadRequest"),
+        std.json.Bad { .. } => refused("BadRequest"),
+        passkey.BadSite.Id => refused("BadSite"),
+        passkey.BadSite.NoOrigin => refused("BadSite"),
+        passkey.BadSite.Origin { .. } => refused("BadSite"),
+    }
+}
+
+priv fn served(mut open: passkey.Challenges, r: Request) -> str fails { std.Malformed, passkey.BadSite } {
+    let verification: passkey.UserVerification = if r.verified { .Required } else { .Preferred }
+    let site = passkey.Site.new("localhost", "Check", [ORIGIN], verification)?
+    let challenge = unb64(r.challenge)?
+    let random: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut random, challenge[..std.num.min(32u64, challenge.len())])
+    let user = unb64(r.user)?
+    match r.op {
+        "begin_registration" => site.begin_registration(mut open, b"check", passkey.User { id: user, name: "sam", display_name: "Sam" }, [], random, r.now_ms),
+        "begin_sign_in" => site.begin_sign_in(mut open, b"check", [], random, r.now_ms),
+        "finish_registration" => registered(try finish_registration(site, mut open, user, r)),
+        "check_registration" => registered(try check_registration(site, user, r, challenge)),
+        "finish_sign_in" => signed_in(try finish_sign_in(site, mut open, stored(r)?, r)),
+        "check_sign_in" => signed_in(try check_sign_in(site, stored(r)?, r, challenge)),
+        _ => refused("BadRequest"),
+    }
+}
+
+priv fn finish_registration(site: passkey.Site, mut open: passkey.Challenges, user: [u8], r: Request) -> passkey.Registered fails { passkey.Refused } {
+    site.finish_registration(mut open, b"check", user, passkey.Registration.decode(r.response)?, r.now_ms)?
+}
+
+priv fn check_registration(site: passkey.Site, user: [u8], r: Request, challenge: [u8]) -> passkey.Registered fails { passkey.Refused } {
+    site.check_registration(user, passkey.Registration.decode(r.response)?, challenge)?
+}
+
+priv fn finish_sign_in(site: passkey.Site, mut open: passkey.Challenges, move kept: passkey.Credential, r: Request) -> passkey.SignedIn fails { passkey.Refused } {
+    site.finish_sign_in(mut open, b"check", kept, passkey.Assertion.decode(r.response)?, r.now_ms)?
+}
+
+priv fn check_sign_in(site: passkey.Site, move kept: passkey.Credential, r: Request, challenge: [u8]) -> passkey.SignedIn fails { passkey.Refused } {
+    site.check_sign_in(kept, passkey.Assertion.decode(r.response)?, challenge)?
+}
+
+priv fn stored(r: Request) -> passkey.Credential fails { std.Malformed } {
+    let key = unb64(r.key)?
+    let read = (try passkey.PublicKey.from_cose(key)).ok()
+    let .Some(key) = read else { fail std.Malformed { at: 0 } }
+    let user = unb64(r.user)?
+    let backup: passkey.Backup = match r.backup { "DeviceBound" => .DeviceBound, "Eligible" => .Eligible, "BackedUp" => .BackedUp, _ => .Unknown }
+    passkey.Credential { id: unb64(r.id)?, key, user: if user.len() > 0 { .Some(user) } else { .None }, sign_count: r.count.to_u32(), backup }
+}
+
+priv fn registered(outcome: Result<passkey.Registered, passkey.Refused>) -> str {
+    match outcome { .Ok(made) => accepted(made.credential, made.user_verified, "${made.attestation}"), .Err(why) => refused("$why") }
+}
+
+priv fn signed_in(outcome: Result<passkey.SignedIn, passkey.Refused>) -> str {
+    match outcome { .Ok(done) => accepted(done.credential, done.user_verified, ""), .Err(why) => refused("$why") }
+}
+
+priv fn accepted(c: passkey.Credential, verified: bool, attestation: str) -> str {
+    let out = std.json.Writer.new()
+    out.object { w =>
+        w.field_bool("ok", true)
+        w.field_str("id", b64(c.id))
+        w.field_str("key", b64(c.key.to_cose()))
+        w.field_str("spki", b64(c.key.to_spki()))
+        w.field_u64("count", c.sign_count.to_u64())
+        w.field_str("backup", "${c.backup}")
+        w.field_bool("verified", verified)
+        w.field_str("attestation", attestation)
+    }
+    std.json.Writer.finish(move out)
+}
+
+priv fn refused(why: str) -> str {
+    let out = std.json.Writer.new()
+    out.object { w =>
+        w.field_bool("ok", false)
+        w.field_str("why", why)
+    }
+    std.json.Writer.finish(move out)
+}
+
+priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+priv fn unb64(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(text, .UrlNoPad)? }

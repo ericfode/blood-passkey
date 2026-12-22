@@ -1,0 +1,205 @@
+namespace passkey
+
+priv const LIFETIME: u64 = 2
+priv const LAST_TICK: u64 = 4
+priv const DESKS: u64 = 2
+priv const MADE: u64 = 3
+
+@derive(Copy, Eq, Show)
+priv enum Shortcut { None, KeepsUsed, AnySession, AnyCeremony, NoExpiry, RestoresUsed }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Asked { priv ceremony: Ceremony, priv session: u8, priv at: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Accepted { priv which: u64, priv ceremony: Ceremony, priv session: u8, priv at: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Move {
+    Tick
+    Restart
+    Ask { ceremony: Ceremony, session: u8 }
+    Answer { which: u64, ceremony: Ceremony, session: u8 }
+}
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    priv now: u64
+    priv open: Challenges
+    priv saved: Challenges
+    priv asked: Vec<Asked>
+    priv accepted: Vec<Accepted>
+}
+
+@derive(Copy)
+priv struct Desk { priv shortcut: Shortcut }
+
+impl verify.Named<Move> for Desk {
+    fn action_name(m: Desk, a: Move) -> str {
+        match a { .Tick => "tick", .Restart => "restart", .Ask { .. } => "ask", .Answer { .. } => "answer" }
+    }
+}
+
+priv fn random_of(which: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    out[0] = which.to_u8()
+    out
+}
+
+priv fn started(shortcut: Shortcut) -> Challenges {
+    Challenges.new(if shortcut is .NoExpiry { 100 } else { LIFETIME }, DESKS)
+}
+
+impl verify.Model<World, Move> for Desk {
+    fn init(m: Desk, mut out: Vec<World>) {
+        out.push(World { now: 0, open: started(m.shortcut), saved: started(m.shortcut), asked: [], accepted: [] })
+    }
+
+    fn actions(m: Desk, s: World, mut out: Vec<Move>) {
+        if s.now < LAST_TICK { out.push(.Tick) }
+        out.push(.Restart)
+        for ceremony in [Ceremony.Register, Ceremony.SignIn] {
+            for session in [0u8, 1u8] {
+                if s.asked.len() < MADE { out.push(.Ask { ceremony, session }) }
+                for which in 0..s.asked.len() { out.push(.Answer { which, ceremony, session }) }
+            }
+        }
+    }
+
+    fn step(m: Desk, s: World, a: Move) -> Option<World> {
+        let n = s.clone()
+        match a {
+            .Tick => { n.now += 1 },
+            .Restart => { n.open = if m.shortcut is .RestoresUsed { s.saved.clone() } else { started(m.shortcut) } },
+            .Ask { ceremony, session } => {
+                n.open.issue(ceremony, [session], [], random_of(s.asked.len()), s.now)
+                n.asked.push(Asked { ceremony, session, at: s.now })
+                if m.shortcut is .RestoresUsed { n.saved = n.open.clone() }
+            },
+            .Answer { which, ceremony, session } => {
+                let truth = s.asked[which]
+                let claimed_session = if m.shortcut is .AnySession { truth.session } else { session }
+                let claimed_ceremony = if m.shortcut is .AnyCeremony { truth.ceremony } else { ceremony }
+                if !n.open.take(claimed_ceremony, [claimed_session], [], random_of(which), s.now) {
+                    return if n.open == s.open { .None } else { .Some(n) }
+                }
+                if m.shortcut is .KeepsUsed { n.open = s.open.clone() }
+                n.accepted.push(Accepted { which, ceremony, session, at: s.now })
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(m: Desk, s: World, mut out: Vec<verify.FailureId>) {
+        if s.open.len() > DESKS { out.push(verify.FailureId.invariant("bounded", .Custom("capacity"))) }
+        for i in 0..s.accepted.len() {
+            let used = s.accepted[i]
+            let truth = s.asked[used.which]
+            if used.session != truth.session { out.push(verify.FailureId.invariant("session", .Custom("borrowed"))) }
+            if used.ceremony != truth.ceremony { out.push(verify.FailureId.invariant("ceremony", .Custom("swapped"))) }
+            if used.at - truth.at >= LIFETIME { out.push(verify.FailureId.invariant("lifetime", .Custom("late"))) }
+            for j in 0..i {
+                if s.accepted[j].which == used.which { out.push(verify.FailureId.invariant("single_use", .Custom("replayed"))) }
+            }
+        }
+    }
+}
+
+priv fn explored(shortcut: Shortcut) -> verify.Proof<Move> {
+    let spec = verify.spec<Desk, World, Move>(Desk { shortcut })
+    spec.try_explore(.{ name: "challenges" }).verdict
+}
+
+test "a challenge is accepted once, in time, for its own session and ceremony" {
+    explored(.None).assert_proved()
+}
+
+test "each unsafe shortcut with challenges is caught" {
+    for row in [(Shortcut.KeepsUsed, "single_use"), (Shortcut.RestoresUsed, "single_use"), (Shortcut.AnySession, "session"), (Shortcut.AnyCeremony, "ceremony"), (Shortcut.NoExpiry, "lifetime")] {
+        let verdict = explored(row.0)
+        assert verdict is .Violated { .. }
+        if verdict is .Violated { id, .. } { std.test.assert_eq("${row.0}", id.op, row.1) }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Turn { Press { copy: u8 }, Read { copy: u8 }, Write { copy: u8 } }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Copies {
+    priv stored: u32
+    priv device: [u32; 2]
+    priv sent: [u32; 2]
+    priv read: [u32; 2]
+    priv stage: [u8; 2]
+    priv last_accepted: u32
+    priv repeated: bool
+}
+
+@derive(Copy)
+priv struct Counter { priv blind_write: bool, priv unchecked: bool }
+
+impl verify.Named<Turn> for Counter {
+    fn action_name(m: Counter, a: Turn) -> str {
+        match a { .Press { .. } => "press", .Read { .. } => "read", .Write { .. } => "write" }
+    }
+}
+
+impl verify.Model<Copies, Turn> for Counter {
+    fn init(m: Counter, mut out: Vec<Copies>) {
+        out.push(Copies { stored: 1, device: [1, 1], sent: [0, 0], read: [0, 0], stage: [0, 0], last_accepted: 1, repeated: false })
+    }
+
+    fn actions(m: Counter, s: Copies, mut out: Vec<Turn>) {
+        for copy in [0u8, 1u8] {
+            match s.stage[copy.to_u64()] {
+                0 if s.device[copy.to_u64()] < 4 => out.push(.Press { copy }),
+                1 => out.push(.Read { copy }),
+                2 => out.push(.Write { copy }),
+                _ => {},
+            }
+        }
+    }
+
+    fn step(m: Counter, s: Copies, a: Turn) -> Option<Copies> {
+        let n = s
+        match a {
+            .Press { copy } => {
+                let i = copy.to_u64()
+                n.device[i] = s.device[i] + 1
+                n.sent[i] = n.device[i]
+                n.stage[i] = 1
+            },
+            .Read { copy } => {
+                let i = copy.to_u64()
+                n.read[i] = s.stored
+                n.stage[i] = if m.unchecked || counter_advances(s.stored, s.sent[i]) { 2 } else { 0 }
+            },
+            .Write { copy } => {
+                let i = copy.to_u64()
+                n.stage[i] = 0
+                if m.blind_write || s.stored == s.read[i] {
+                    n.repeated = s.repeated || s.sent[i] <= s.last_accepted
+                    n.stored = s.sent[i]
+                    n.last_accepted = s.sent[i]
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(m: Counter, s: Copies, mut out: Vec<verify.FailureId>) {
+        if s.repeated { out.push(verify.FailureId.invariant("counter", .Custom("repeated"))) }
+    }
+}
+
+priv fn counted(m: Counter) -> verify.Proof<Turn> {
+    let spec = verify.spec<Counter, Copies, Turn>(m)
+    spec.try_explore(.{ name: "counter", deadlock: false }).verdict
+}
+
+test "two copies of a key never both sign in with one counter value" {
+    counted(Counter { blind_write: false, unchecked: false }).assert_proved()
+    assert counted(Counter { blind_write: true, unchecked: false }) is .Violated { .. }
+    assert counted(Counter { blind_write: false, unchecked: true }) is .Violated { .. }
+}

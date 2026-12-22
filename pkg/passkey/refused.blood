@@ -1,0 +1,22 @@
+namespace passkey
+
+@derive(Copy, Eq, Show)
+pub enum Part { Response, ClientData, AuthenticatorData, PublicKey, Attestation }
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    Malformed { part: Part }
+    WrongCeremony
+    WrongChallenge
+    WrongOrigin
+    Embedded
+    WrongSite
+    WrongCredential
+    WrongUser
+    UserAbsent
+    UserUnverified
+    BadSignature
+    CounterStuck
+    BackupChanged
+    UnsupportedKey
+}

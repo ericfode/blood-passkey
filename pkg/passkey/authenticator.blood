@@ -1,0 +1,99 @@
+namespace passkey
+
+@derive(Copy, Eq, Show)
+pub enum Backup { Unknown, DeviceBound, Eligible, BackedUp }
+
+@derive(Eq)
+pub struct Credential {
+    pub id: Vec<u8>
+    pub key: PublicKey
+    pub user: Option<Vec<u8>>
+    pub sign_count: u32
+    pub backup: Backup
+}
+
+priv struct AuthenticatorData {
+    priv site_hash: [u8; 32]
+    priv user_present: bool
+    priv user_verified: bool
+    priv backup: Backup
+    priv sign_count: u32
+    priv attested: Option<Attested>
+}
+
+priv struct Attested {
+    priv authenticator: [u8; 16]
+    priv id: Vec<u8>
+    priv key: [u64; 2]
+}
+
+priv const FIXED_BYTES: u64 = 37
+priv const MAX_ID_BYTES: u64 = 1_023
+
+priv const USER_PRESENT: u8 = 0x01
+priv const USER_VERIFIED: u8 = 0x04
+priv const BACKUP_ELIGIBLE: u8 = 0x08
+priv const BACKED_UP: u8 = 0x10
+priv const HAS_CREDENTIAL: u8 = 0x40
+priv const HAS_EXTENSIONS: u8 = 0x80
+
+priv fn backup_consistent(before: Backup, now: Backup) -> bool {
+    before is .Unknown || (before is .DeviceBound) == (now is .DeviceBound)
+}
+
+priv fn read_authenticator_data(data: [u8]) -> AuthenticatorData fails { Refused } {
+    let broken = Refused.Malformed { part: .AuthenticatorData }
+    if data.len() < FIXED_BYTES { fail broken }
+    let flags = data[32]
+    let backup: Backup = match (flags & BACKUP_ELIGIBLE != 0, flags & BACKED_UP != 0) {
+        (false, false) => .DeviceBound,
+        (true, false) => .Eligible,
+        (true, true) => .BackedUp,
+        (false, true) => fail broken,
+    }
+    let at = FIXED_BYTES
+    let attested: Option<Attested> = .None
+    if flags & HAS_CREDENTIAL != 0 {
+        if data.len() < at + 18 { fail broken }
+        let id_len = data[at + 16].to_u64() * 256 + data[at + 17].to_u64()
+        let id_at = at + 18
+        if id_len == 0 || id_len > MAX_ID_BYTES || data.len() < id_at + id_len { fail broken }
+        let authenticator: [u8; 16] = [0; 16]
+        let _ = std.slice.copy_bytes(mut authenticator, data[at..at + 16])
+        let key_at = id_at + id_len
+        at = cbor_map_end(data, key_at)?
+        attested = .Some(Attested { authenticator, id: std.slice.to_vec(data[id_at..key_at]), key: [key_at, at] })
+    }
+    if flags & HAS_EXTENSIONS != 0 { at = cbor_map_end(data, at)? }
+    if at != data.len() { fail broken }
+    let site_hash: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut site_hash, data[0..32])
+    AuthenticatorData {
+        site_hash,
+        user_present: flags & USER_PRESENT != 0,
+        user_verified: flags & USER_VERIFIED != 0,
+        backup,
+        sign_count: std.bytes.load_u32_be(data, 33),
+        attested,
+    }
+}
+
+priv fn cbor_map_end(data: [u8], from: u64) -> u64 fails { Refused } {
+    let rest = data[from..]
+    try {
+        let items = cbor.Decoder.new(rest, cbor_limits(true))?
+        if !(items.peek_kind(rest)? is .Map) { fail .Malformed { part: .AuthenticatorData } }
+        items.skip(rest)?
+        from + items.at()
+    } catch {
+        cbor.Error { .. } => fail .Malformed { part: .AuthenticatorData },
+        _ => ?,
+    }
+}
+
+priv fn signed_bytes(authenticator_data: [u8], client_data: [u8]) -> Vec<u8> {
+    let signed = std.bytes.Bytes.with_capacity(authenticator_data.len() + 32)
+    signed.push_bytes(authenticator_data)
+    signed.push_bytes(std.crypto.sha256(client_data))
+    std.bytes.Bytes.into_vec(move signed)
+}

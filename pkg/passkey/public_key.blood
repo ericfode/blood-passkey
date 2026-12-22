@@ -1,0 +1,264 @@
+namespace passkey
+
+@derive(Copy, Eq, Show)
+pub enum Algorithm { Es256, EdDsa, Rs256 }
+
+@derive(Eq)
+pub struct PublicKey {
+    priv algorithm: Algorithm
+    priv material: Vec<u8>
+    priv exponent: Vec<u8>
+}
+
+priv const OID_EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+priv const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+
+priv const DER_INTEGER: u8 = 0x02
+priv const DER_BITS: u8 = 0x03
+priv const DER_NULL: u8 = 0x05
+priv const DER_OID: u8 = 0x06
+priv const DER_SEQUENCE: u8 = 0x30
+
+priv const COSE_KEY_TYPE: i64 = 1
+priv const COSE_ALGORITHM: i64 = 3
+priv const COSE_CURVE: i64 = -1
+priv const COSE_X: i64 = -2
+priv const COSE_Y: i64 = -3
+priv const COSE_MODULUS: i64 = -1
+priv const COSE_EXPONENT: i64 = -2
+
+pub fn Algorithm.cose_id(a: Algorithm) -> i64 {
+    match a { .Es256 => -7, .EdDsa => -8, .Rs256 => -257 }
+}
+
+pub fn PublicKey.algorithm(k: PublicKey) -> Algorithm { k.algorithm }
+
+pub fn PublicKey.verifies(k: PublicKey, message: [u8], signature: [u8]) -> bool {
+    match k.algorithm {
+        .Es256 => try { tls.ecdsa_verify(.P256, k.material, std.crypto.sha256(message), signature)?; true } catch { tls.BadSignature {} => false },
+        .Rs256 => try { tls.rsa_pkcs1_verify(k.material, k.exponent, .Sha256, std.crypto.sha256(message), signature)?; true } catch { tls.BadSignature {} => false },
+        .EdDsa => {
+            let key: [u8; 32] = [0; 32]
+            let _ = std.slice.copy_bytes(mut key, k.material)
+            std.crypto.ed25519_verify_bytes(key, message, signature) is .Valid
+        },
+    }
+}
+
+pub fn PublicKey.from_cose(data: [u8]) -> PublicKey fails { Refused } {
+    let doc = parse_cbor(data, .PublicKey)?
+    let algorithm = cose_int(doc, COSE_ALGORITHM)?
+    let key_type = cose_int(doc, COSE_KEY_TYPE)?
+    let curve: i64 = if key_type == 1 || key_type == 2 { cose_int(doc, COSE_CURVE)? } else { 0 }
+    match key_type {
+        2 if algorithm == Algorithm.Es256.cose_id() && curve == 1 => {
+            let x = cose_bytes(doc, data, COSE_X)?
+            let y = cose_bytes(doc, data, COSE_Y)?
+            if x.len() != 32 || y.len() != 32 { fail .Malformed { part: .PublicKey } }
+            let point = std.bytes.Bytes.with_capacity(65)
+            point.push_byte(4)
+            point.push_bytes(x)
+            point.push_bytes(y)
+            es256_key(std.bytes.Bytes.into_vec(move point))?
+        },
+        1 if algorithm == Algorithm.EdDsa.cose_id() && curve == 6 => ed25519_key(cose_bytes(doc, data, COSE_X)?)?,
+        3 if algorithm == Algorithm.Rs256.cose_id() => rs256_key(cose_bytes(doc, data, COSE_MODULUS)?, cose_bytes(doc, data, COSE_EXPONENT)?)?,
+        _ => fail .UnsupportedKey,
+    }
+}
+
+pub fn PublicKey.to_cose(k: PublicKey) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    match k.algorithm {
+        .Es256 => {
+            out.map(5)
+            out.i64(COSE_KEY_TYPE)
+            out.i64(2)
+            out.i64(COSE_ALGORITHM)
+            out.i64(k.algorithm.cose_id())
+            out.i64(COSE_CURVE)
+            out.i64(1)
+            out.i64(COSE_X)
+            out.bytes(k.material[1..33])
+            out.i64(COSE_Y)
+            out.bytes(k.material[33..65])
+        },
+        .EdDsa => {
+            out.map(4)
+            out.i64(COSE_KEY_TYPE)
+            out.i64(1)
+            out.i64(COSE_ALGORITHM)
+            out.i64(k.algorithm.cose_id())
+            out.i64(COSE_CURVE)
+            out.i64(6)
+            out.i64(COSE_X)
+            out.bytes(k.material)
+        },
+        .Rs256 => {
+            out.map(4)
+            out.i64(COSE_KEY_TYPE)
+            out.i64(3)
+            out.i64(COSE_ALGORITHM)
+            out.i64(k.algorithm.cose_id())
+            out.i64(COSE_MODULUS)
+            out.bytes(k.material)
+            out.i64(COSE_EXPONENT)
+            out.bytes(k.exponent)
+        },
+    }
+    cbor.Encoder.finish(move out)
+}
+
+pub fn PublicKey.from_spki(der: [u8]) -> PublicKey fails { Refused } {
+    if der.len() > MAX_KEY_BYTES { fail .Malformed { part: .PublicKey } }
+    try { read_spki(der)? } catch {
+        tls.BadDer { .. } => fail .Malformed { part: .PublicKey },
+        _ => ?,
+    }
+}
+
+pub fn PublicKey.to_spki(k: PublicKey) -> Vec<u8> {
+    let algorithm = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0)
+    match k.algorithm {
+        .Es256 => {
+            push_der(mut algorithm, DER_OID, OID_EC)
+            push_der(mut algorithm, DER_OID, OID_P256)
+            body.push_bytes(k.material)
+        },
+        .EdDsa => {
+            push_der(mut algorithm, DER_OID, OID_ED25519)
+            body.push_bytes(k.material)
+        },
+        .Rs256 => {
+            push_der(mut algorithm, DER_OID, OID_RSA)
+            push_der(mut algorithm, DER_NULL, [])
+            let numbers = std.bytes.Bytes.new()
+            push_der_uint(mut numbers, k.material)
+            push_der_uint(mut numbers, k.exponent)
+            push_der(mut body, DER_SEQUENCE, numbers)
+        },
+    }
+    let fields = std.bytes.Bytes.new()
+    push_der(mut fields, DER_SEQUENCE, algorithm)
+    push_der(mut fields, DER_BITS, body)
+    let out = std.bytes.Bytes.new()
+    push_der(mut out, DER_SEQUENCE, fields)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const MAX_KEY_BYTES: u64 = 2_048
+
+priv fn es256_key(move point: Vec<u8>) -> PublicKey fails { Refused } {
+    if !tls.ec_point_valid(.P256, point) { fail .Malformed { part: .PublicKey } }
+    PublicKey { algorithm: .Es256, material: point, exponent: [] }
+}
+
+priv fn ed25519_key(move material: Vec<u8>) -> PublicKey fails { Refused } {
+    if material.len() != 32 { fail .Malformed { part: .PublicKey } }
+    PublicKey { algorithm: .EdDsa, material, exponent: [] }
+}
+
+priv fn rs256_key(move modulus: Vec<u8>, move exponent: Vec<u8>) -> PublicKey fails { Refused } {
+    if !tls.rsa_key_ok(modulus, exponent) { fail .UnsupportedKey }
+    PublicKey { algorithm: .Rs256, material: modulus, exponent }
+}
+
+priv fn parse_cbor(data: [u8], part: Part) -> cbor.Doc fails { Refused } {
+    try { cbor.Doc.parse_with(data, cbor_limits(false))? } catch { cbor.Error { .. } => fail .Malformed { part } }
+}
+
+priv fn cbor_limits(allow_trailing: bool) -> cbor.Options {
+    cbor.Options {
+        max_bytes: MAX_RESPONSE_BYTES,
+        max_depth: 8,
+        max_items: 1_024,
+        max_string_bytes: MAX_RESPONSE_BYTES,
+        allow_indefinite: false,
+        reject_duplicate_keys: true,
+        allow_trailing,
+    }
+}
+
+priv fn cose_field(doc: cbor.Doc, label: i64) -> cbor.NodeId fails { Refused } {
+    let root = doc.root()
+    if !(doc.kind(root) is .Map) { fail .Malformed { part: .PublicKey } }
+    let fields = doc.map_iter(root)
+    while fields.next(doc) is .Some(field) {
+        if doc.as_i64(field.0) is .Some(found) && found == label { return field.1 }
+    }
+    fail .Malformed { part: .PublicKey }
+}
+
+priv fn cose_int(doc: cbor.Doc, label: i64) -> i64 fails { Refused } {
+    let .Some(value) = doc.as_i64(cose_field(doc, label)?) else { fail .Malformed { part: .PublicKey } }
+    value
+}
+
+priv fn cose_bytes(doc: cbor.Doc, data: [u8], label: i64) -> Vec<u8> fails { Refused } {
+    let .Some(value) = doc.as_bytes(cose_field(doc, label)?, data) else { fail .Malformed { part: .PublicKey } }
+    std.slice.to_vec(value)
+}
+
+priv fn read_spki(der: [u8]) -> PublicKey fails { Refused, tls.BadDer } {
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, DER_SEQUENCE)?
+    top.finish()?
+    let fields = top.enter(whole)?
+    let algorithm = fields.enter(fields.expect(der, DER_SEQUENCE)?)?
+    let bits = tls.der_bits(der, fields.expect(der, DER_BITS)?)?
+    fields.finish()?
+    if bits.unused != 0 { fail .Malformed { part: .PublicKey } }
+    let body = spanned(der, bits.bytes)
+    let oid = spanned(der, tls.der_oid(der, algorithm.expect(der, DER_OID)?)?)
+    if oid == OID_EC[..] {
+        let curve = spanned(der, tls.der_oid(der, algorithm.expect(der, DER_OID)?)?)
+        algorithm.finish()?
+        if curve != OID_P256[..] { fail .UnsupportedKey }
+        return es256_key(std.slice.to_vec(body))?
+    }
+    if oid == OID_ED25519[..] {
+        algorithm.finish()?
+        return ed25519_key(std.slice.to_vec(body))?
+    }
+    if oid == OID_RSA[..] {
+        tls.der_null(der, algorithm.expect(der, DER_NULL)?)?
+        algorithm.finish()?
+        let inner = fields.over(bits.bytes)?
+        let numbers = inner.enter(inner.expect(der, DER_SEQUENCE)?)?
+        inner.finish()?
+        let modulus = tls.der_uint(der, numbers.expect(der, DER_INTEGER)?)?
+        let exponent = tls.der_uint(der, numbers.expect(der, DER_INTEGER)?)?
+        numbers.finish()?
+        return rs256_key(std.slice.to_vec(spanned(der, modulus)), std.slice.to_vec(spanned(der, exponent)))?
+    }
+    fail .UnsupportedKey
+}
+
+priv fn spanned(data: [u8], span: std.bytes.Span) -> [u8] from { data } {
+    let from = span.off.to_u64()
+    data[from..from + span.len.to_u64()]
+}
+
+priv fn push_der(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    let len = body.len()
+    if len >= 0x100 {
+        out.push_byte(0x82)
+        out.push_byte((len >> 8).to_u8())
+    } else if len >= 0x80 {
+        out.push_byte(0x81)
+    }
+    out.push_byte(len.to_u8())
+    out.push_bytes(body)
+}
+
+priv fn push_der_uint(mut out: std.bytes.Bytes, magnitude: [u8]) {
+    let body = std.bytes.Bytes.new()
+    if magnitude[0] >= 0x80 { body.push_byte(0) }
+    body.push_bytes(magnitude)
+    push_der(mut out, DER_INTEGER, body)
+}

@@ -1,0 +1,53 @@
+namespace passkey
+
+@derive(Copy, Eq, Show)
+pub enum UserVerification { Required, Preferred, Discouraged }
+
+@derive(Copy, Eq, Show)
+pub enum BadSite { Id, NoOrigin, Origin { at: u64 } }
+
+pub struct Site {
+    priv id: str
+    priv id_hash: [u8; 32]
+    priv name: str
+    priv origins: Vec<str>
+    priv verification: UserVerification
+}
+
+pub fn Site.new(move id: str, move name: str, move origins: Vec<str>, verification: UserVerification) -> Site fails { BadSite } {
+    if !is_domain(id) { fail .Id }
+    if origins.len() == 0 { fail .NoOrigin }
+    for at in 0..origins.len() {
+        if !origin_belongs(origins[at], id) { fail .Origin { at } }
+    }
+    let id_hash = std.crypto.sha256(std.bytes.of_str(id))
+    Site { id, id_hash, name, origins, verification }
+}
+
+priv fn is_domain(id: str) -> bool {
+    if id.len() == 0 || id.len() > 253 { return false }
+    for label in id.split(".") {
+        if label.len() == 0 || label.len() > 63 { return false }
+        for b in std.bytes.of_str(label) {
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn origin_belongs(origin: str, id: str) -> bool {
+    let secure = origin.starts_with("https://")
+    if !secure && !origin.starts_with("http://") { return false }
+    let host_at: u64 = if secure { 8 } else { 7 }
+    let port_at = origin.find_from(":", host_at) catch { NotFound {} => origin.len() }
+    if port_at < origin.len() && !is_port(origin[port_at + 1..]) { return false }
+    let host: view str = origin[host_at..port_at]
+    if !is_domain(host) { return false }
+    if !secure && host != "localhost" && !host.ends_with(".localhost") { return false }
+    host == id || host.ends_with(".$id")
+}
+
+priv fn is_port(text: str) -> bool {
+    let port = std.num.parse_u64(text) ?? 0
+    port > 0 && port <= 65_535 && "$port" == text
+}

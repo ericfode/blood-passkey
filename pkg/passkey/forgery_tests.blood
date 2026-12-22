@@ -1,0 +1,164 @@
+namespace passkey.tests
+
+priv struct Forgery {
+    priv name: str
+    priv answer: Answer
+    priv refused: passkey.Refused
+}
+
+priv fn attempt(d: Device, stored: passkey.Credential, a: Answer) -> Result<passkey.SignedIn, passkey.Refused> fails { passkey.BadSite } {
+    let place = site(.Required)?
+    try sign_in_checked(place, stored, std.bytes.of_str(answer_json(d, a)), CHALLENGE)
+}
+
+priv fn enroll(d: Device, a: Answer, format: str) -> Result<passkey.Registered, passkey.Refused> fails { passkey.BadSite, passkey.Refused } {
+    let place = site(.Required)?
+    let json = std.bytes.of_str(registration_json(d.id, std.bytes.of_str(client_data_of(a)), attestation_of(d, a, format)?))
+    try registration_checked(place, json, CHALLENGE)
+}
+
+priv fn shared_forgeries() -> Vec<Forgery> {
+    [
+        Forgery { name: "another challenge", answer: Answer { challenge: "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg" }, refused: .WrongChallenge },
+        Forgery { name: "a shortened challenge", answer: Answer { challenge: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw" }, refused: .WrongChallenge },
+        Forgery { name: "another origin", answer: Answer { origin: "https://example.org.evil.com" }, refused: .WrongOrigin },
+        Forgery { name: "plain http", answer: Answer { origin: "http://example.org" }, refused: .WrongOrigin },
+        Forgery { name: "an embedded page", answer: Answer { extra: ",\"crossOrigin\":true" }, refused: .Embedded },
+        Forgery { name: "a named embedder", answer: Answer { extra: ",\"topOrigin\":\"https://a.com\"" }, refused: .Embedded },
+        Forgery { name: "a second origin", answer: Answer { extra: ",\"origin\":\"https://a.com\"" }, refused: .Malformed { part: .ClientData } },
+        Forgery { name: "an escaped second type", answer: Answer { extra: ",\"t\\u0079pe\":\"webauthn.create\"" }, refused: .Malformed { part: .ClientData } },
+        Forgery { name: "another site", answer: Answer { site: "example.com" }, refused: .WrongSite },
+        Forgery { name: "nobody present", answer: Answer { flags: VERIFIED }, refused: .UserAbsent },
+        Forgery { name: "nobody verified", answer: Answer { flags: PRESENT }, refused: .UserUnverified },
+        Forgery { name: "backed up but not eligible", answer: Answer { flags: PRESENT | VERIFIED | BACKED_UP }, refused: .Malformed { part: .AuthenticatorData } },
+        Forgery { name: "bytes left over", answer: Answer { tail: [0] }, refused: .Malformed { part: .AuthenticatorData } },
+        Forgery { name: "missing extensions", answer: Answer { flags: PRESENT | VERIFIED | EXTENDED }, refused: .Malformed { part: .AuthenticatorData } },
+        Forgery { name: "extensions that are no map", answer: Answer { flags: PRESENT | VERIFIED | EXTENDED, tail: [1] }, refused: .Malformed { part: .AuthenticatorData } },
+        Forgery { name: "an extension given twice", answer: Answer { flags: PRESENT | VERIFIED | EXTENDED, tail: [0xa2, 1, 1, 1, 2] }, refused: .Malformed { part: .AuthenticatorData } },
+    ]
+}
+
+test "a correctly signed answer to the wrong question is refused" {
+    for algorithm in [passkey.Algorithm.Es256, passkey.Algorithm.EdDsa] {
+        let d = Device { algorithm }
+        let stored = stored_key(d)?
+        assert (attempt(d, stored, Answer {})?).is_ok()
+        assert attempt(d, stored, Answer { kind: "webauthn.create" })?.err() == .Some(.WrongCeremony)
+        assert attempt(d, stored, Answer { kind: "payment.get" })?.err() == .Some(.WrongCeremony)
+        for f in shared_forgeries() {
+            std.test.assert_eq(f.name, attempt(d, stored, f.answer)?.err(), Option.Some(f.refused))
+        }
+    }
+}
+
+test "a registration that answers the wrong question is refused" {
+    let d = Device {}
+    for format in ["none", "packed"] {
+        assert (enroll(d, Answer { kind: "webauthn.create" }, format)?).is_ok()
+        assert enroll(d, Answer {}, format)?.err() == .Some(.WrongCeremony)
+        for f in shared_forgeries() {
+            let answer = Answer { kind: "webauthn.create", ..f.answer.clone() }
+            std.test.assert_eq(f.name, enroll(d, answer, format)?.err(), Option.Some(f.refused))
+        }
+    }
+}
+
+test "a registration names the credential that the device made" {
+    let d = Device {}
+    let a = Answer { kind: "webauthn.create" }
+    let json = std.bytes.of_str(registration_json([5, 5], std.bytes.of_str(client_data_of(a)), attestation_of(d, a, "none")?))
+    let place = site(.Required)?
+    assert (try registration_checked(place, json, CHALLENGE)).err() == .Some(.WrongCredential)
+    let bare = cbor.Encoder.new()
+    bare.map(3)
+    bare.text("fmt")
+    bare.text("none")
+    bare.text("attStmt")
+    bare.map(0)
+    bare.text("authData")
+    bare.bytes(authenticator_data_of(a))
+    let without = std.bytes.of_str(registration_json(d.id, std.bytes.of_str(client_data_of(a)), bare.view_of()))
+    assert (try registration_checked(place, without, CHALLENGE)).err() == .Some(.Malformed { part: .AuthenticatorData })
+}
+
+test "self attestation signed by another key is refused" {
+    let d = Device {}
+    let a = Answer { kind: "webauthn.create" }
+    let place = site(.Required)?
+    let attestation = attestation_of(d, a, "packed")?
+    let other = Answer { extra: ",\"x\":1", ..a.clone() }
+    let json = std.bytes.of_str(registration_json(d.id, std.bytes.of_str(client_data_of(other)), attestation))
+    assert (try registration_checked(place, json, CHALLENGE)).err() == .Some(.BadSignature)
+}
+
+test "a sign-in belongs to one credential, one key and one user" {
+    let d = Device {}
+    let stored = stored_key(d)?
+    let thief = Device { seed: [4; 32] }
+    assert attempt(thief, stored, Answer {})?.err() == .Some(.BadSignature)
+    assert attempt(Device { id: [9] }, stored, Answer {})?.err() == .Some(.WrongCredential)
+    assert attempt(d, stored, Answer { user: .Some(b"other") })?.err() == .Some(.WrongUser)
+    assert (attempt(d, stored, Answer { user: .Some(b"user") })?).is_ok()
+    let imported = passkey.Credential { user: .None, backup: .Unknown, ..stored.clone() }
+    let learned = (attempt(d, imported, Answer { user: .Some(b"other"), flags: PRESENT | VERIFIED | ELIGIBLE })?)?
+    assert learned.credential.backup == .Eligible
+}
+
+test "a signature counter moves forward or stays unused" {
+    let d = Device {}
+    let cases: Vec<(u32, u32, bool)> = [(0, 0, true), (0, 1, true), (5, 6, true), (5, 5, false), (5, 4, false), (5, 0, false), (0xffff_fffe, 0xffff_ffff, true)]
+    for row in cases {
+        let stored = passkey.Credential { sign_count: row.0, ..stored_key(d)? }
+        let outcome = attempt(d, stored, Answer { count: row.1 })?
+        assert outcome.is_ok() == row.2
+        if outcome is .Ok(done) { assert done.credential.sign_count == row.1 } else { assert outcome.err() == .Some(.CounterStuck) }
+    }
+}
+
+test "a key cannot change whether it may be backed up" {
+    let d = Device {}
+    let bound = stored_key(d)?
+    let synced = passkey.Credential { backup: .Eligible, ..stored_key(d)? }
+    let both = PRESENT | VERIFIED | ELIGIBLE | BACKED_UP
+    assert attempt(d, bound, Answer { flags: both })?.err() == .Some(.BackupChanged)
+    assert attempt(d, synced, Answer {})?.err() == .Some(.BackupChanged)
+    assert (attempt(d, synced, Answer { flags: both })?)?.credential.backup == .BackedUp
+}
+
+test "no changed byte of an answer changes what it proves" {
+    let place = site(.Preferred)?
+    for algorithm in [passkey.Algorithm.Es256, passkey.Algorithm.EdDsa] {
+        let d = Device { algorithm }
+        let stored = stored_key(d)?
+        let json = std.bytes.of_str(answer_json(d, Answer { count: 1 }))
+        let original = (try sign_in_checked(place, stored, json, CHALLENGE))?
+        verify.property(seed: 11, trials: 400) { mut t =>
+            let changed = json.clone()
+            let at = t.pick(json.len())
+            changed[at] = changed[at] ^ (1u8 << t.pick(8).to_u8())
+            match (try sign_in_checked(place, stored, changed, CHALLENGE)) { .Ok(done) => done == original, .Err(_) => true }
+        }
+    }
+}
+
+test "damaged registrations and keys are read safely" {
+    let place = site(.Preferred)?
+    let d = Device {}
+    let a = Answer { kind: "webauthn.create" }
+    let client = std.bytes.of_str(client_data_of(a))
+    let attestation = attestation_of(d, a, "none")?
+    let spki = device_key(d)?.to_spki()
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let damaged = attestation.clone()
+        for _ in 0..1 + t.pick(4) { damaged[t.pick(damaged.len())] = t.pick(256).to_u8() }
+        damaged.truncate(damaged.len() - t.pick(damaged.len()))
+        let named = match (try registration_checked(place, std.bytes.of_str(registration_json(d.id, client, damaged)), CHALLENGE)) {
+            .Ok(made) => made.credential.id == d.id,
+            .Err(_) => true,
+        }
+        let other = spki.clone()
+        other[t.pick(other.len())] = t.pick(256).to_u8()
+        let kept = match (try passkey.PublicKey.from_spki(other)) { .Ok(key) => key.to_spki() == other, .Err(_) => true }
+        named && kept
+    }
+}

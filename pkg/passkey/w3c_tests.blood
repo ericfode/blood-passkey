@@ -1,0 +1,45 @@
+namespace passkey.tests
+
+priv fn register(v: Vector) -> Result<passkey.Registered, passkey.Refused> fails { passkey.BadSite, std.Malformed } {
+    let json = std.bytes.of_str(registration_json(unhex(v.id)?, unhex(v.register_client_data)?, unhex(v.attestation)?))
+    let place = site(.Preferred)?
+    let challenge = unhex(v.register_challenge)?
+    try registration_checked(place, json, challenge)
+}
+
+priv fn sign_in(v: Vector, stored: passkey.Credential, signature: [u8]) -> Result<passkey.SignedIn, passkey.Refused> fails { passkey.BadSite, std.Malformed } {
+    let json = std.bytes.of_str(assertion_json(unhex(v.id)?, unhex(v.client_data)?, unhex(v.authenticator_data)?, signature, ""))
+    let place = site(.Preferred)?
+    let challenge = unhex(v.challenge)?
+    try sign_in_checked(place, stored, json, challenge)
+}
+
+test "W3C examples register and sign in with every supported algorithm" {
+    let expected: Vec<(Vector, passkey.Algorithm, passkey.Attestation)> = [
+        (ES256, .Es256, .None),
+        (SELF_ES256, .Es256, .SelfSigned),
+        (LONG_ID, .Es256, .None),
+        (PACKED_RS256, .Rs256, .Unverified),
+        (PACKED_EDDSA, .EdDsa, .Unverified),
+    ]
+    for row in expected {
+        let made = (register(row.0)?)?
+        assert made.credential.key.algorithm() == row.1
+        assert made.attestation == row.2
+        let signature = unhex(row.0.signature)?
+        assert (sign_in(row.0, made.credential, signature)?)?.credential.id == made.credential.id
+        for at in [0u64, signature.len() / 2, signature.len() - 1] {
+            let altered = signature.clone()
+            altered[at] = altered[at] ^ 1
+            assert sign_in(row.0, made.credential, altered)?.err() == .Some(.BadSignature)
+        }
+        assert passkey.PublicKey.from_spki(made.credential.key.to_spki())? == made.credential.key
+        assert passkey.PublicKey.from_cose(made.credential.key.to_cose())? == made.credential.key
+    }
+}
+
+test "W3C examples from an embedded page or with an unsupported key are refused" {
+    assert register(CROSS_ORIGIN)?.err() == .Some(.Embedded)
+    assert register(TOP_ORIGIN)?.err() == .Some(.Embedded)
+    assert register(PACKED_ES384)?.err() == .Some(.UnsupportedKey)
+}

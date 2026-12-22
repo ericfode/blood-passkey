@@ -1,0 +1,147 @@
+namespace passkey.tests
+
+priv const CHALLENGE: [u8; 32] = [7; 32]
+priv const ORIGIN: str = "https://example.org"
+priv const PRESENT: u8 = 0x01
+priv const VERIFIED: u8 = 0x04
+priv const ELIGIBLE: u8 = 0x08
+priv const BACKED_UP: u8 = 0x10
+priv const ATTESTED: u8 = 0x40
+priv const EXTENDED: u8 = 0x80
+
+priv struct Device {
+    priv seed: [u8; 32] = [3; 32]
+    priv algorithm: passkey.Algorithm = .Es256
+    priv id: Vec<u8> = [1, 2, 3, 4]
+}
+
+priv struct Answer {
+    priv kind: str = "webauthn.get"
+    priv challenge: str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+    priv origin: str = "https://example.org"
+    priv extra: str = ""
+    priv site: str = "example.org"
+    priv flags: u8 = 0x05
+    priv count: u32 = 0
+    priv tail: Vec<u8> = []
+    priv user: Option<Vec<u8>> = .None
+}
+
+priv fn site(verification: passkey.UserVerification) -> passkey.Site fails { passkey.BadSite } {
+    passkey.Site.new("example.org", "Example", [ORIGIN], verification)?
+}
+
+priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+priv fn device_key(d: Device) -> passkey.PublicKey fails { passkey.Refused } {
+    let out = cbor.Encoder.new()
+    match d.algorithm {
+        .Es256 => {
+            let point: [u8; 65] = [0; 65]
+            tls.p256_public_into(d.seed, mut point)
+            out.map(5)
+            out.i64(1)
+            out.i64(2)
+            out.i64(3)
+            out.i64(-7)
+            out.i64(-1)
+            out.i64(1)
+            out.i64(-2)
+            out.bytes(point[1..33])
+            out.i64(-3)
+            out.bytes(point[33..65])
+        },
+        _ => {
+            out.map(4)
+            out.i64(1)
+            out.i64(1)
+            out.i64(3)
+            out.i64(-8)
+            out.i64(-1)
+            out.i64(6)
+            out.i64(-2)
+            out.bytes(std.crypto.ed25519_public(d.seed))
+        },
+    }
+    passkey.PublicKey.from_cose(out.view_of())?
+}
+
+priv fn stored_key(d: Device) -> passkey.Credential fails { passkey.Refused } {
+    passkey.Credential { id: d.id.clone(), key: device_key(d)?, user: .Some(b"user"), sign_count: 0, backup: .DeviceBound }
+}
+
+priv fn device_sign(d: Device, message: [u8]) -> Vec<u8> {
+    match d.algorithm {
+        .Es256 => tls.ecdsa_p256_sign(d.seed, std.crypto.sha256(message)),
+        _ => std.slice.to_vec(std.crypto.ed25519_sign_bytes(d.seed, message)),
+    }
+}
+
+priv fn client_data_of(a: Answer) -> str {
+    "{\"type\":\"${a.kind}\",\"challenge\":\"${a.challenge}\",\"origin\":\"${a.origin}\"${a.extra}}"
+}
+
+priv fn authenticator_data_of(a: Answer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.crypto.sha256(std.bytes.of_str(a.site)))
+    out.push_byte(a.flags)
+    out.push_u32_be(a.count)
+    out.push_bytes(a.tail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn answer_json(d: Device, a: Answer) -> str {
+    let client = std.bytes.of_str(client_data_of(a))
+    let data = authenticator_data_of(a)
+    let signed = std.bytes.Bytes.from_vec(data.clone())
+    signed.push_bytes(std.crypto.sha256(client))
+    let user = match a.user { .Some(u) => ",\"userHandle\":\"${b64(u)}\"", .None => ",\"userHandle\":null" }
+    assertion_json(d.id, client, data, device_sign(d, signed), user)
+}
+
+priv fn attestation_of(d: Device, a: Answer, format: str) -> Vec<u8> fails { passkey.Refused } {
+    let attested = std.bytes.Bytes.new()
+    attested.push_bytes([9u8; 16])
+    attested.push_u16_be(d.id.len().to_u16())
+    attested.push_bytes(d.id)
+    attested.push_bytes(device_key(d)?.to_cose())
+    attested.push_bytes(a.tail)
+    let data = authenticator_data_of(Answer { tail: std.bytes.Bytes.into_vec(move attested), flags: a.flags | ATTESTED, ..a.clone() })
+    let signed = std.bytes.Bytes.from_vec(data.clone())
+    signed.push_bytes(std.crypto.sha256(std.bytes.of_str(client_data_of(a))))
+    let out = cbor.Encoder.new()
+    out.map(3)
+    out.text("fmt")
+    out.text(format)
+    out.text("attStmt")
+    if format == "none" { out.map(0) } else {
+        out.map(2)
+        out.text("alg")
+        out.i64(d.algorithm.cose_id())
+        out.text("sig")
+        out.bytes(device_sign(d, signed))
+    }
+    out.text("authData")
+    out.bytes(data)
+    cbor.Encoder.finish(move out)
+}
+
+priv fn assertion_json(id: [u8], client: [u8], data: [u8], signature: [u8], user: str) -> str {
+    let name = b64(id)
+    "{\"id\":\"$name\",\"rawId\":\"$name\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"${b64(client)}\",\"authenticatorData\":\"${b64(data)}\",\"signature\":\"${b64(signature)}\"$user}}"
+}
+
+priv fn registration_json(id: [u8], client: [u8], attestation: [u8]) -> str {
+    let name = b64(id)
+    "{\"id\":\"$name\",\"rawId\":\"$name\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"${b64(client)}\",\"attestationObject\":\"${b64(attestation)}\"}}"
+}
+
+priv fn registration_checked(place: passkey.Site, json: [u8], challenge: [u8]) -> passkey.Registered fails { passkey.Refused } {
+    place.check_registration(b"user", passkey.Registration.decode(json)?, challenge)?
+}
+
+priv fn sign_in_checked(place: passkey.Site, stored: passkey.Credential, json: [u8], challenge: [u8]) -> passkey.SignedIn fails { passkey.Refused } {
+    place.check_sign_in(stored, passkey.Assertion.decode(json)?, challenge)?
+}

@@ -1,0 +1,53 @@
+namespace passkey
+
+pub struct Assertion {
+    priv id: Vec<u8>
+    priv client_data: Vec<u8>
+    priv authenticator_data: Vec<u8>
+    priv signature: Vec<u8>
+    priv user: Option<Vec<u8>>
+}
+
+@derive(Eq)
+pub struct SignedIn {
+    pub credential: Credential
+    pub user_verified: bool
+}
+
+pub fn Assertion.decode(json: [u8]) -> Assertion fails { Refused } {
+    if json.len() > MAX_RESPONSE_BYTES { fail .Malformed { part: .Response } }
+    try {
+        let body = whole_json(json)?
+        let id = credential_id(body)?
+        let response = body.field("response")?
+        let user: Option<Vec<u8>> = match response.opt_str("userHandle")? {
+            .Some(text) if text.len() > 0 => .Some(from_base64url(text, .Response)?),
+            _ => .None,
+        }
+        Assertion {
+            id,
+            client_data: base64url_field(response, "clientDataJSON")?,
+            authenticator_data: base64url_field(response, "authenticatorData")?,
+            signature: base64url_field(response, "signature")?,
+            user,
+        }
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { part: .Response },
+        _ => ?,
+    }
+}
+
+pub fn Assertion.credential_id(a: Assertion) -> Vec<u8> { a.id.clone() }
+
+pub fn Site.check_sign_in(site: Site, stored: Credential, a: Assertion, challenge: [u8]) -> SignedIn fails { Refused } {
+    if a.id != stored.id { fail .WrongCredential }
+    if stored.user is .Some(owner) && a.user is .Some(claimed) && owner != claimed { fail .WrongUser }
+    accept_client(site, read_client_data(a.client_data)?, .SignIn, challenge)?
+    let data = read_authenticator_data(a.authenticator_data)?
+    accept_authenticator(site, data)?
+    if !backup_consistent(stored.backup, data.backup) { fail .BackupChanged }
+    if !stored.key.verifies(signed_bytes(a.authenticator_data, a.client_data), a.signature) { fail .BadSignature }
+    if (stored.sign_count != 0 || data.sign_count != 0) && data.sign_count <= stored.sign_count { fail .CounterStuck }
+    let credential = Credential { sign_count: data.sign_count, backup: data.backup, ..stored.clone() }
+    SignedIn { credential, user_verified: data.user_verified }
+}

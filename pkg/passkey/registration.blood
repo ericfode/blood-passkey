@@ -1,0 +1,76 @@
+namespace passkey
+
+@derive(Copy, Eq, Show)
+pub enum Attestation { None, SelfSigned, Unverified }
+
+pub struct Registration {
+    priv id: Vec<u8>
+    priv client_data: Vec<u8>
+    priv attestation: Vec<u8>
+}
+
+@derive(Eq)
+pub struct Registered {
+    pub credential: Credential
+    pub user_verified: bool
+    pub authenticator: [u8; 16]
+    pub attestation: Attestation
+}
+
+pub fn Registration.decode(json: [u8]) -> Registration fails { Refused } {
+    if json.len() > MAX_RESPONSE_BYTES { fail .Malformed { part: .Response } }
+    try {
+        let body = whole_json(json)?
+        let response = body.field("response")?
+        Registration {
+            id: credential_id(body)?,
+            client_data: base64url_field(response, "clientDataJSON")?,
+            attestation: base64url_field(response, "attestationObject")?,
+        }
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { part: .Response },
+        _ => ?,
+    }
+}
+
+pub fn Registration.credential_id(r: Registration) -> Vec<u8> { r.id.clone() }
+
+pub fn Site.check_registration(site: Site, user: [u8], r: Registration, challenge: [u8]) -> Registered fails { Refused } {
+    accept_client(site, read_client_data(r.client_data)?, .Register, challenge)?
+    let broken = Refused.Malformed { part: .Attestation }
+    let doc = parse_cbor(r.attestation, .Attestation)?
+    if !(doc.kind(doc.root()) is .Map) { fail broken }
+    let .Some(format_at) = doc.get_text(doc.root(), r.attestation, "fmt") else { fail broken }
+    let .Some(format) = doc.as_str(format_at, r.attestation) else { fail broken }
+    let .Some(statement) = doc.get_text(doc.root(), r.attestation, "attStmt") else { fail broken }
+    if !(doc.kind(statement) is .Map) { fail broken }
+    let .Some(data_at) = doc.get_text(doc.root(), r.attestation, "authData") else { fail broken }
+    let .Some(raw) = doc.as_bytes(data_at, r.attestation) else { fail broken }
+    let data = read_authenticator_data(raw)?
+    accept_authenticator(site, data)?
+    let .Some(attested) = data.attested else { fail .Malformed { part: .AuthenticatorData } }
+    if attested.id != r.id { fail .WrongCredential }
+    let key = PublicKey.from_cose(raw[attested.key[0]..attested.key[1]])?
+    let attestation = read_statement(doc, statement, r.attestation, format, key, signed_bytes(raw, r.client_data))?
+    Registered {
+        credential: Credential { id: r.id.clone(), key, user: .Some(std.slice.to_vec(user)), sign_count: data.sign_count, backup: data.backup },
+        user_verified: data.user_verified,
+        authenticator: attested.authenticator,
+        attestation,
+    }
+}
+
+priv fn read_statement(doc: cbor.Doc, statement: cbor.NodeId, data: [u8], format: str, key: PublicKey, signed: Vec<u8>) -> Attestation fails { Refused } {
+    let broken = Refused.Malformed { part: .Attestation }
+    if format == "none" {
+        if doc.len(statement) != 0 { fail broken }
+        return .None
+    }
+    if format != "packed" || doc.get_text(statement, data, "x5c") is .Some(_) { return .Unverified }
+    let .Some(algorithm_at) = doc.get_text(statement, data, "alg") else { fail broken }
+    if doc.as_i64(algorithm_at) != .Some(key.algorithm().cose_id()) { fail broken }
+    let .Some(signature_at) = doc.get_text(statement, data, "sig") else { fail broken }
+    let .Some(signature) = doc.as_bytes(signature_at, data) else { fail broken }
+    if !key.verifies(signed, signature) { fail .BadSignature }
+    .SelfSigned
+}

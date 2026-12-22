@@ -1,0 +1,86 @@
+namespace passkey
+
+@derive(Copy, Eq, Show, Ord, Hash)
+pub enum Ceremony { Register, SignIn }
+
+priv struct ClientData {
+    priv ceremony: Ceremony
+    priv challenge: Vec<u8>
+    priv origin: str
+    priv embedded: bool
+}
+
+priv const MAX_RESPONSE_BYTES: u64 = 65_536
+
+priv fn read_client_data(raw: [u8]) -> ClientData fails { Refused } {
+    let broken = Refused.Malformed { part: .ClientData }
+    let kind: Option<str> = .None
+    let challenge: Option<str> = .None
+    let origin: Option<str> = .None
+    let cross: Option<bool> = .None
+    let top: bool = false
+    try {
+        let body = whole_json(raw)?
+        while body.next_field()? is .Some(field) {
+            let name = std.text.from_utf8_slice(field.key_raw)?
+            if name.contains("\\") { fail broken }
+            match name {
+                "type" if kind is .None => { kind = .Some(field.value.as_str()?) },
+                "challenge" if challenge is .None => { challenge = .Some(field.value.as_str()?) },
+                "origin" if origin is .None => { origin = .Some(field.value.as_str()?) },
+                "crossOrigin" if cross is .None => { cross = .Some(field.value.as_bool()?) },
+                "topOrigin" if !top => { top = true },
+                "type" | "challenge" | "origin" | "crossOrigin" | "topOrigin" => fail broken,
+                _ => {},
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail broken,
+        std.Malformed { .. } => fail broken,
+        _ => ?,
+    }
+    let .Some(kind) = kind else { fail broken }
+    let .Some(challenge) = challenge else { fail broken }
+    let .Some(origin) = origin else { fail broken }
+    let ceremony: Ceremony = match kind {
+        "webauthn.create" => .Register,
+        "webauthn.get" => .SignIn,
+        _ => fail .WrongCeremony,
+    }
+    ClientData { ceremony, challenge: from_base64url(challenge, .ClientData)?, origin, embedded: top || (cross ?? false) }
+}
+
+priv fn accept_client(site: Site, client: ClientData, ceremony: Ceremony, challenge: [u8]) fails { Refused } {
+    if client.ceremony != ceremony { fail .WrongCeremony }
+    if challenge.len() < 16 || !std.crypto.ct_eq(client.challenge, challenge) { fail .WrongChallenge }
+    if !site.origins.contains(client.origin) { fail .WrongOrigin }
+    if client.embedded { fail .Embedded }
+}
+
+priv fn accept_authenticator(site: Site, data: AuthenticatorData) fails { Refused } {
+    if data.site_hash != site.id_hash { fail .WrongSite }
+    if !data.user_present { fail .UserAbsent }
+    if site.verification is .Required && !data.user_verified { fail .UserUnverified }
+}
+
+priv fn whole_json(raw: [u8]) -> std.json.Cursor from { raw } fails { std.json.Bad, Refused } {
+    let scan = std.json.Cursor.new(raw)
+    scan.skip_value()?
+    if !scan.at_end() { fail .Malformed { part: .Response } }
+    std.json.Cursor.new(raw)
+}
+
+priv fn from_base64url(text: str, part: Part) -> Vec<u8> fails { Refused } {
+    std.enc.base64_decode_vec(text, .UrlNoPad) catch { std.Malformed { .. } => fail .Malformed { part } }
+}
+
+priv fn credential_id(body: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, Refused } {
+    if body.field("type")?.as_str()? != "public-key" { fail .Malformed { part: .Response } }
+    let id = base64url_field(body, "id")?
+    if id.len() == 0 || id.len() > MAX_ID_BYTES || base64url_field(body, "rawId")? != id { fail .Malformed { part: .Response } }
+    id
+}
+
+priv fn base64url_field(body: std.json.Cursor, name: str) -> Vec<u8> fails { std.json.Bad, Refused } {
+    from_base64url(body.field(name)?.as_str()?, .Response)?
+}

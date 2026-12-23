@@ -2,7 +2,7 @@ namespace passkey_check
 
 @derive(std.Json)
 priv struct Request {
-    priv op: str
+    priv op: Op
     priv verified: bool = false
     priv response: str = ""
     priv challenge: str = ""
@@ -12,6 +12,28 @@ priv struct Request {
     priv user: str = ""
     priv backup: str = "Unknown"
     priv now_ms: u64 = 0
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Op { BeginRegistration, BeginSignIn, FinishRegistration, CheckRegistration, FinishSignIn, CheckSignIn }
+
+@derive(std.Json)
+priv struct Accepted {
+    priv ok: bool
+    priv id: str
+    priv key: str
+    priv spki: str
+    priv count: u64
+    priv backup: str
+    priv verified: bool
+    priv attestation: str
+}
+
+@derive(std.Json)
+priv struct Declined {
+    priv ok: bool
+    priv why: str
 }
 
 priv const ORIGIN: str = "http://localhost:8787"
@@ -47,13 +69,12 @@ priv fn served(mut open: passkey.Challenges, r: Request) -> str fails { std.Malf
     let _ = std.slice.copy_bytes(mut random, challenge[..std.num.min(32u64, challenge.len())])
     let user = unb64(r.user)?
     match r.op {
-        "begin_registration" => site.begin_registration(mut open, b"check", passkey.User { id: user, name: "sam", display_name: "Sam" }, [], random, r.now_ms),
-        "begin_sign_in" => site.begin_sign_in(mut open, b"check", [], random, r.now_ms),
-        "finish_registration" => registered(try finish_registration(site, mut open, user, r)),
-        "check_registration" => registered(try check_registration(site, user, r, challenge)),
-        "finish_sign_in" => signed_in(try finish_sign_in(site, mut open, stored(r)?, r)),
-        "check_sign_in" => signed_in(try check_sign_in(site, stored(r)?, r, challenge)),
-        _ => refused("BadRequest"),
+        .BeginRegistration => site.begin_registration(mut open, b"check", passkey.User { id: user, name: "sam", display_name: "Sam" }, [], random, r.now_ms),
+        .BeginSignIn => site.begin_sign_in(mut open, b"check", [], random, r.now_ms),
+        .FinishRegistration => registered(try finish_registration(site, mut open, user, r)),
+        .CheckRegistration => registered(try check_registration(site, user, r, challenge)),
+        .FinishSignIn => signed_in(try finish_sign_in(site, mut open, stored(r)?, r)),
+        .CheckSignIn => signed_in(try check_sign_in(site, stored(r)?, r, challenge)),
     }
 }
 
@@ -91,28 +112,19 @@ priv fn signed_in(outcome: Result<passkey.SignedIn, passkey.Refused>) -> str {
 }
 
 priv fn accepted(c: passkey.Credential, verified: bool, attestation: str) -> str {
-    let out = std.json.Writer.new()
-    out.object { w =>
-        w.field_bool("ok", true)
-        w.field_str("id", b64(c.id))
-        w.field_str("key", b64(c.key.to_cose()))
-        w.field_str("spki", b64(c.key.to_spki()))
-        w.field_u64("count", c.sign_count.to_u64())
-        w.field_str("backup", "${c.backup}")
-        w.field_bool("verified", verified)
-        w.field_str("attestation", attestation)
-    }
-    std.json.Writer.finish(move out)
+    std.json.encode(Accepted {
+        ok: true
+        id: b64(c.id)
+        key: b64(c.key.to_cose())
+        spki: b64(c.key.to_spki())
+        count: c.sign_count.to_u64()
+        backup: "${c.backup}"
+        verified
+        attestation: attestation.clone()
+    })
 }
 
-priv fn refused(why: str) -> str {
-    let out = std.json.Writer.new()
-    out.object { w =>
-        w.field_bool("ok", false)
-        w.field_str("why", why)
-    }
-    std.json.Writer.finish(move out)
-}
+priv fn refused(why: str) -> str { std.json.encode(Declined { ok: false, why: why.clone() }) }
 
 priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
 

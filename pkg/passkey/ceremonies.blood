@@ -6,39 +6,93 @@ pub struct User {
     pub display_name: str
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CreationOptions {
+    challenge: str
+    rp: RelyingParty
+    user: UserEntity
+    pub_key_cred_params: Vec<KeyParams>
+    timeout: u64
+    exclude_credentials: Vec<Descriptor>
+    authenticator_selection: Selection
+    attestation: Conveyance
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RequestOptions {
+    challenge: str
+    rp_id: str
+    timeout: u64
+    allow_credentials: Vec<Descriptor>
+    user_verification: UserVerification
+}
+
+@derive(std.Json)
+priv struct RelyingParty {
+    id: str
+    name: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UserEntity {
+    id: str
+    name: str
+    display_name: str
+}
+
+@derive(Copy, std.Json)
+priv struct KeyParams {
+    @std.Json(rename: "type")
+    kind: CredentialType
+    alg: i64
+}
+
+@derive(std.Json)
+priv struct Descriptor {
+    @std.Json(rename: "type")
+    kind: CredentialType
+    id: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Selection {
+    resident_key: ResidentKey
+    require_resident_key: bool
+    user_verification: UserVerification
+}
+
+@derive(Copy, std.Json)
+priv enum CredentialType {
+    @std.Json(rename: "public-key")
+    PublicKey
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum ResidentKey { Required }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum Conveyance { None }
+
 pub fn Site.begin_registration(site: Site, mut open: Challenges, session: [u8], user: User, existing: Vec<Vec<u8>>, random: [u8; 32], now_ms: u64) -> str
     requires user.id.len() >= 1 && user.id.len() <= 64 {
     open.issue(.Register, session, user.id, random, now_ms)
-    let out = std.json.Writer.new()
-    out.object { w =>
-        w.field_str("challenge", to_base64url(random))
-        w.field_object("rp") { rp =>
-            rp.field_str("id", site.id)
-            rp.field_str("name", site.name)
-        }
-        w.field_object("user") { u =>
-            u.field_str("id", to_base64url(user.id))
-            u.field_str("name", user.name)
-            u.field_str("displayName", user.display_name)
-        }
-        w.field_array("pubKeyCredParams") { keys =>
-            for algorithm in [Algorithm.Es256, Algorithm.EdDsa, Algorithm.Rs256] {
-                keys.object { key =>
-                    key.field_str("type", "public-key")
-                    key.field_i64("alg", algorithm.cose_id())
-                }
-            }
-        }
-        w.field_u64("timeout", open.lifetime_ms)
-        write_ids(mut w, "excludeCredentials", existing)
-        w.field_object("authenticatorSelection") { choice =>
-            choice.field_str("residentKey", "required")
-            choice.field_bool("requireResidentKey", true)
-            choice.field_str("userVerification", verification_name(site.verification))
-        }
-        w.field_str("attestation", "none")
-    }
-    std.json.Writer.finish(move out)
+    let algorithms: [Algorithm; 3] = [.Es256, .EdDsa, .Rs256]
+    std.json.encode(CreationOptions {
+        challenge: to_base64url(random)
+        rp: RelyingParty { id: site.id.clone(), name: site.name.clone() }
+        user: UserEntity { id: to_base64url(user.id), name: user.name.clone(), display_name: user.display_name.clone() }
+        pub_key_cred_params: [KeyParams { kind: .PublicKey, alg: algorithm.cose_id() } for algorithm in algorithms]
+        timeout: open.lifetime_ms
+        exclude_credentials: descriptors(existing)
+        authenticator_selection: Selection { resident_key: .Required, require_resident_key: true, user_verification: site.verification }
+        attestation: .None
+    })
 }
 
 pub fn Site.finish_registration(site: Site, mut open: Challenges, session: [u8], user_id: [u8], r: Registration, now_ms: u64) -> Registered fails { Refused } {
@@ -49,15 +103,13 @@ pub fn Site.finish_registration(site: Site, mut open: Challenges, session: [u8],
 
 pub fn Site.begin_sign_in(site: Site, mut open: Challenges, session: [u8], allowed: Vec<Vec<u8>>, random: [u8; 32], now_ms: u64) -> str {
     open.issue(.SignIn, session, [], random, now_ms)
-    let out = std.json.Writer.new()
-    out.object { w =>
-        w.field_str("challenge", to_base64url(random))
-        w.field_str("rpId", site.id)
-        w.field_u64("timeout", open.lifetime_ms)
-        write_ids(mut w, "allowCredentials", allowed)
-        w.field_str("userVerification", verification_name(site.verification))
-    }
-    std.json.Writer.finish(move out)
+    std.json.encode(RequestOptions {
+        challenge: to_base64url(random)
+        rp_id: site.id.clone()
+        timeout: open.lifetime_ms
+        allow_credentials: descriptors(allowed)
+        user_verification: site.verification
+    })
 }
 
 pub fn Site.finish_sign_in(site: Site, mut open: Challenges, session: [u8], stored: Credential, a: Assertion, now_ms: u64) -> SignedIn fails { Refused } {
@@ -66,19 +118,8 @@ pub fn Site.finish_sign_in(site: Site, mut open: Challenges, session: [u8], stor
     site.check_sign_in(stored, a, challenge)?
 }
 
-priv fn write_ids(mut w: std.json.Writer, name: str, ids: Vec<Vec<u8>>) {
-    w.field_array(name) { list =>
-        for id in ids {
-            list.object { entry =>
-                entry.field_str("type", "public-key")
-                entry.field_str("id", to_base64url(id))
-            }
-        }
-    }
-}
-
-priv fn verification_name(v: UserVerification) -> str {
-    match v { .Required => "required", .Preferred => "preferred", .Discouraged => "discouraged" }
+priv fn descriptors(ids: Vec<Vec<u8>>) -> Vec<Descriptor> {
+    [Descriptor { kind: .PublicKey, id: to_base64url(id) } for id in ids]
 }
 
 priv fn to_base64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }

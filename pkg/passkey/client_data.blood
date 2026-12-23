@@ -1,7 +1,12 @@
 namespace passkey
 
-@derive(Copy, Eq, Show, Ord, Hash)
-pub enum Ceremony { Register, SignIn }
+@derive(Copy, Eq, Show, Ord, Hash, std.Name, std.FromName)
+pub enum Ceremony {
+    @std.Name(text: "webauthn.create")
+    Register
+    @std.Name(text: "webauthn.get")
+    SignIn
+}
 
 priv struct ClientData {
     priv ceremony: Ceremony
@@ -42,11 +47,7 @@ priv fn read_client_data(raw: [u8]) -> ClientData fails { Refused } {
     let .Some(kind) = kind else { fail broken }
     let .Some(challenge) = challenge else { fail broken }
     let .Some(origin) = origin else { fail broken }
-    let ceremony: Ceremony = match kind {
-        "webauthn.create" => .Register,
-        "webauthn.get" => .SignIn,
-        _ => fail .WrongCeremony,
-    }
+    let .Some(ceremony) = Ceremony.from_name(kind) else { fail .WrongCeremony }
     ClientData { ceremony, challenge: from_base64url(challenge, .ClientData)?, origin, embedded: top || (cross ?? false) }
 }
 

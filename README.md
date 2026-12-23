@@ -3,7 +3,7 @@
 Passkey sign-in (WebAuthn level 3) for [Blood](https://github.com/anomalyco/blood) 0.0.19. Checks registrations and sign-ins with ES256, EdDSA (Ed25519) and RS256 keys. Pure: no function reads a clock, a file, the network or random numbers.
 
 ```sh
-blood pkg add github:ericfode/blood-passkey@<commit> --path pkg/passkey
+blood pkg add github:ericfode/blood-passkey@v0.1.0 --path pkg/passkey
 ```
 
 The package's capability line names `.Fs` only because Blood's `tls`, which holds the P-256 and RSA code, declares it. `gate.sh` refuses any function in `pkg/passkey` that needs a capability.
@@ -39,3 +39,21 @@ The caller keeps three promises:
 - A credential id is registered once.
 
 `gate.sh` compares generated answers with SimpleWebAuthn and needs Bun. `node tools/compare/browser.mjs` signs up and signs in with Chromium's virtual passkey device and needs Playwright.
+
+## Status
+
+Early, like Blood itself. It is tested with Blood 0.0.19 and may need changes for later versions. The interface can change between tags, so pin one. No outside party has audited this code or the cryptography under it.
+
+Bug reports are welcome as issues. Include the Blood version and a small example. For a security problem, use "Report a vulnerability" on the Security tab instead.
+
+MIT license, see [LICENSE](LICENSE).
+
+Other libraries in this set:
+
+- [blood-mcp](https://github.com/ericfode/blood-mcp): Model Context Protocol servers and clients
+- [blood-oauth](https://github.com/ericfode/blood-oauth): OAuth 2.1 authorization server
+- [blood-pgkit](https://github.com/ericfode/blood-pgkit): PostgreSQL sessions, transactions with a known outcome, and typed rows
+- [blood-js](https://github.com/ericfode/blood-js): JavaScript and TypeScript with time and memory limits
+- [blood-workers](https://github.com/ericfode/blood-workers): work in separate processes
+- [blood-views](https://github.com/ericfode/blood-views): derived views that update only what changed
+- [blood-spacemolt](https://github.com/ericfode/blood-spacemolt): typed client and fake server for the game SpaceMolt

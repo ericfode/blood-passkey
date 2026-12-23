@@ -1,6 +1,7 @@
 namespace passkey
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
 pub enum UserVerification { Required, Preferred, Discouraged }
 
 @derive(Copy, Eq, Show)

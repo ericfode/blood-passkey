@@ -3,7 +3,13 @@
 Passkey sign-in (WebAuthn level 3) for [Blood](https://github.com/anomalyco/blood) 0.0.19. Checks registrations and sign-ins with ES256, EdDSA (Ed25519) and RS256 keys. Pure: no function reads a clock, a file, the network or random numbers.
 
 ```sh
-blood pkg add github:ericfode/blood-passkey@v0.1.0 --path pkg/passkey
+blood pkg add github:ericfode/blood-passkey@v0.1.0 --path pkg/passkey --caps Fs
+```
+
+Put this line in your `package.blood` first, or in `workspace.blood` if you have one:
+
+```blood
+grants: [Grant { via: ["passkey", "tls"], caps: [.Fs] }]
 ```
 
 The package's capability line names `.Fs` only because Blood's `tls`, which holds the P-256 and RSA code, declares it. `gate.sh` refuses any function in `pkg/passkey` that needs a capability.

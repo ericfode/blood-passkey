@@ -1,5 +1,7 @@
 # blood-passkey
 
+[![BloodPkg](https://bloodpkg.org/badge/ericfode/blood-passkey.svg)](https://bloodpkg.org/pkg/ericfode/blood-passkey/)
+
 Passkey sign-in (WebAuthn level 3) for [Blood](https://github.com/anomalyco/blood) 0.0.19. Checks registrations and sign-ins with ES256, EdDSA (Ed25519) and RS256 keys. Pure: no function reads a clock, a file, the network or random numbers.
 
 ```sh
